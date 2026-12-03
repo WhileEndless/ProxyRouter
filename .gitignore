@@ -33,4 +33,5 @@ Icon?
 *.pac
 config.json
 runtime.json
+learned-apps.json
 .env

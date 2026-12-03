@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import ProxyRouterShared
 
 // MARK: - PAC generation
 
@@ -62,9 +63,11 @@ enum PACGenerator {
         for s in specs {
             switch s {
             case .any: return "true"
-            case .host(let h): parts.append("host == \"\(h)\"")
-            case .domain(let d): parts.append("host == \"\(d)\" || dnsDomainIs(host, \".\(d)\")")
-            case .pattern(let p): parts.append("shExpMatch(host, \"\(p)\")")
+            case .host(let h): parts.append("host == \"\(jsEscape(h))\"")
+            case .domain(let d):
+                let ed = jsEscape(d)
+                parts.append("host == \"\(ed)\" || dnsDomainIs(host, \".\(ed)\")")
+            case .pattern(let p): parts.append("shExpMatch(host, \"\(jsEscape(p))\")")
             case .ipRange(let lo, let hi): ranges.append((lo, hi))
             }
         }
@@ -72,7 +75,12 @@ enum PACGenerator {
         if !ranges.isEmpty {
             parts.append("__in(N(), [" + ranges.map { "[\($0.0),\($0.1)]" }.joined(separator: ",") + "])")
         }
-        return parts.joined(separator: " || ")
+        return parts.isEmpty ? nil : parts.joined(separator: " || ")
+    }
+
+    private static func jsEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     private static func safe(_ s: String) -> String {
@@ -80,7 +88,7 @@ enum PACGenerator {
     }
 }
 
-// MARK: - Test / evaluation (same logic as the PAC file)
+// MARK: - Test / evaluation (exact same logic as the generated PAC file)
 
 struct Evaluation {
     var host: String
@@ -95,14 +103,16 @@ struct Evaluation {
 }
 
 enum Evaluator {
-    static func evaluate(input: String, profiles: [Profile]) -> Evaluation {
+    static func evaluate(input: String,
+                         profiles: [Profile],
+                         dnsLookup: (String) -> [String] = DNS.resolveIPv4) -> Evaluation {
         let host = extractHost(input)
         var cached: UInt32??
         var resolved: String?
         func ip() -> UInt32? {
             if let c = cached { return c }
             var v = IPv4.parse(host)
-            if v == nil, !host.contains(":"), let first = DNS.resolveIPv4(host).first {
+            if v == nil, !host.contains(":"), let first = dnsLookup(host).first {
                 resolved = first
                 v = IPv4.parse(first)
             }
@@ -118,12 +128,20 @@ enum Evaluator {
             }
             for r in p.rules where r.enabled {
                 if r.action == .proxy && !r.isProxyHostValid { continue }
-                for t in r.parsedTargets {
-                    guard let spec = t.spec else { continue }
-                    let hit: Bool
-                    if case .ipRange = spec { hit = spec.matches(host: host, ip: ip()) }
-                    else { hit = spec.matches(host: host, ip: nil) }
-                    if hit {
+                // Evaluate non-IP specs first (matching PACGenerator's short-circuit order)
+                let specs = r.parsedTargets.compactMap(\.spec)
+                for spec in specs {
+                    if case .ipRange = spec { continue }
+                    if spec.matches(host: host, ip: nil) {
+                        return Evaluation(host: host, resolvedIP: resolved, profileName: p.name,
+                                          ruleName: r.name.isEmpty ? nil : r.name,
+                                          matchedTarget: spec.description, result: r.pacResult,
+                                          action: r.actionSummary, excludedBy: excludedBy)
+                    }
+                }
+                for spec in specs {
+                    guard case .ipRange = spec else { continue }
+                    if spec.matches(host: host, ip: ip()) {
                         return Evaluation(host: host, resolvedIP: resolved, profileName: p.name,
                                           ruleName: r.name.isEmpty ? nil : r.name,
                                           matchedTarget: spec.description, result: r.pacResult,
@@ -180,6 +198,10 @@ final class PACServer {
 
     private func handle(_ c: NWConnection) {
         c.start(queue: queue)
+        // Ensure stalled connections cannot sit open indefinitely
+        queue.asyncAfter(deadline: .now() + 5) {
+            if c.state != .cancelled { c.cancel() }
+        }
         receive(c, buffer: Data())
     }
 

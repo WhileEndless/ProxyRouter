@@ -18,7 +18,9 @@ struct MainView: View {
                         Label("Apply Route Changes", systemImage: "exclamationmark.triangle.fill")
                     }
                     .foregroundStyle(model.routeIssue != nil ? .red : .orange)
-                    .help(model.routeIssue ?? "Some interface routes changed but are not applied yet. Applying them asks for your administrator password.")
+                    .help(model.routeIssue ?? (model.helperStatus == .available
+                        ? "Route changes are waiting. Click to apply using Touch ID."
+                        : "Route changes are waiting. Applying them asks for your administrator password once."))
                 }
                 Button { model.applyNow(force: true) } label: {
                     Label("Reapply Everything", systemImage: "arrow.clockwise")
@@ -37,6 +39,8 @@ struct MainView: View {
             StatusView()
         case .test:
             TestView()
+        case .connections:
+            ConnectionsView(monitor: model.connections)
         case .settings:
             SettingsView()
         case nil:
@@ -73,6 +77,11 @@ private struct Sidebar: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(model.routeIssue != nil ? .red : .orange)
                                 .help(model.routeIssue ?? "Route changes are not applied yet")
+                        } else if model.hasWaitingInterface(p) {
+                            Spacer()
+                            Image(systemName: "clock.badge.exclamationmark")
+                                .foregroundStyle(.orange)
+                                .help("Waiting for a disconnected interface")
                         }
                     }
                     .tag(SidebarItem.profile(p.id))
@@ -88,6 +97,7 @@ private struct Sidebar: View {
             Section("System") {
                 Label("Current Status", systemImage: "network").tag(SidebarItem.status)
                 Label("Test an Address", systemImage: "checkmark.seal").tag(SidebarItem.test)
+                Label("Connections", systemImage: "point.3.connected.trianglepath.dotted").tag(SidebarItem.connections)
                 Label("Settings", systemImage: "gearshape").tag(SidebarItem.settings)
             }
         }

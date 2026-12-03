@@ -28,7 +28,7 @@ struct TestView: View {
             } header: {
                 Text("Where would this address go?")
             } footer: {
-                Text("Runs the same logic as the generated PAC file and shows which profile and rule would handle the address. Host names are looked up in DNS when an IP-based rule needs them. Nothing is sent to the address itself.")
+                Text("Runs the exact same logic as the generated PAC file and shows which profile and rule would handle the address. Host names are looked up in DNS when an IP-based rule needs them. Nothing is sent to the address itself.")
             }
 
             if let r = result {
@@ -74,6 +74,40 @@ struct SettingsView: View {
         Form {
             Section {
                 HStack {
+                    LabeledContent("Helper daemon") {
+                        switch model.helperStatus {
+                        case .available:
+                            Label("Installed — Touch ID ready", systemImage: "touchid")
+                                .foregroundStyle(.green)
+                        case .versionMismatch:
+                            Label("Out of date — run make install", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        case .notInstalled:
+                            Label("Not installed (using password prompt)", systemImage: "lock")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Refresh") { Task { await model.refreshStatus() } }
+                        .controlSize(.small)
+                }
+                Picker("Ask for Touch ID again after", selection: $model.settings.touchIDGraceMinutes) {
+                    Text("Every change").tag(0)
+                    Text("5 minutes").tag(5)
+                    Text("15 minutes").tag(15)
+                    Text("30 minutes").tag(30)
+                    Text("Until app quits").tag(-1)
+                }
+                .disabled(model.helperStatus != .available)
+                Toggle("Automatically apply routes when interfaces connect or disconnect", isOn: $model.settings.autoApplyOnInterfaceChange)
+            } header: {
+                Text("Authentication & routing helper")
+            } footer: {
+                Text("Install the app with `make install` to enable the privileged helper daemon so route changes use Touch ID / Apple Watch instead of typing your administrator password. The helper only accepts strictly validated route and proxy commands.")
+            }
+
+            Section {
+                HStack {
                     TextField("Port", value: $port, format: .number.grouping(.never))
                         .frame(width: 200)
                     Button("Apply") {
@@ -92,12 +126,15 @@ struct SettingsView: View {
             } header: {
                 Text("Built-in PAC server")
             } footer: {
-                Text("macOS reads proxy rules from a small web address that this app serves on your own computer (127.0.0.1, not reachable from other machines). Keep the app running while a profile is active. Only change the port if another program already uses it.")
+                Text("macOS reads proxy rules from a small web address that this app serves on your own computer (127.0.0.1, not reachable from other machines). Keep the app running while a profile is active.")
             }
 
             Section {
                 Toggle("Restore the original proxy settings when quitting", isOn: $model.settings.restoreOnQuit)
-                Toggle("Also remove added routes when quitting (asks for your password)", isOn: $model.settings.removeRoutesOnQuit)
+                Toggle(model.helperStatus == .available
+                       ? "Also remove added routes when quitting"
+                       : "Also remove added routes when quitting (asks for your password)",
+                       isOn: $model.settings.removeRoutesOnQuit)
                     .disabled(!model.settings.restoreOnQuit)
             } header: {
                 Text("When the app quits")
@@ -129,13 +166,16 @@ struct SettingsView: View {
 
             Section("Good to know") {
                 Text("• Proxy rules are followed by apps that use the macOS proxy settings, such as Safari, Chrome and most Mac apps. Command-line tools like curl ignore them.")
-                Text("• Rules with an “Out through” interface change the system routing table, so they apply to every app, including command-line tools.")
-                Text("• If another program (for example a VPN client) already has a route for the same network, this app replaces it while the profile is on.")
+                Text("• Rules with an “Out through” interface change the system routing table, so they apply to every app, including command-line tools and UDP traffic.")
+                Text("• If an interface (such as a VPN tunnel) is disconnected, its routes are skipped cleanly and applied automatically once it reconnects.")
             }
             .font(.callout)
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
-        .onAppear { port = model.settings.pacPort }
+        .onAppear {
+            port = model.settings.pacPort
+            Task { await model.refreshStatus() }
+        }
     }
 }

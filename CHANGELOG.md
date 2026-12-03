@@ -4,6 +4,42 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Touch ID / Apple Watch authentication**: a strictly allowlisted `ProxyRouterHelper`
+  LaunchDaemon paired with macOS `LocalAuthentication` (`LAContext`) replaces repeated
+  administrator password prompts, with configurable grace periods in Settings and automatic
+  fallback when the helper is not installed.
+- **`Makefile`** with `make install`, `make uninstall`, `make build`, `make test`, and
+  `make clean` for one-command installation to `/Applications/ProxyRouter.app` plus helper setup.
+- **Smart missing-interface handling & event-driven tracking**: replaced primary-only
+  `NWPathMonitor` checks with `SCDynamicStore` interface/link notifications. Disconnected,
+  down, no-IP, or gateway-less interfaces are skipped safely (with a waiting indicator)
+  instead of failing or black-holing traffic, stale routes are cleaned up on disconnect,
+  and routes re-apply when interfaces come back online.
+- **Lightweight, on-demand Connections inspector**: shows open TCP/UDP connections, owning
+  app, outbound interface, and rule evaluation — runs only while the screen is open (0% CPU
+  in the background) and lets you copy or add observed IPs / `/24` subnets to rules.
+- **Manual proxy conflict detection** in Status and Profile Editor when a managed network
+  service also has a manual HTTP/HTTPS/SOCKS proxy enabled.
+- **Automated unit test suite** (`ProxyRouterTests`) covering IPv4/CIDR math, target parsing,
+  PAC/Evaluator parity, missing/down interface route planning, helper validation security,
+  and backward-compatible config decoding.
+
+### Fixed
+- **Eliminated intermittent high CPU usage**: removed continuous background socket scanning,
+  per-connection process-table scans, unused `AppGateway` / `Interception` / `BundleHosts`
+  subsystems, and redundant route/DNS planning on non-routing edits; added app icon caching
+  and PAC server connection timeouts.
+- **Fixed missing interface dead-code bug** in `RoutePlanner` where absent interfaces were
+  never detected because `Interfaces.list()` pre-filtered down interfaces.
+- **Fixed route priority and error reporting**: routes now follow the same top-to-bottom
+  first-match priority as PAC rules, route errors are no longer swallowed by `/dev/null`,
+  and only routes that actually succeeded are recorded as applied.
+- **Zero-subprocess gateway detection**: reads interface routers from `SCDynamicStore` first
+  before falling back to `/sbin/route`.
+
 ## [0.2.0] - 2026-09-25
 
 ### Added
@@ -50,5 +86,6 @@ First public release.
 - Tolerant configuration loading so user data survives app updates.
 - About window and version information.
 
+[0.3.0]: https://github.com/WhileEndless/ProxyRouter/releases/tag/v0.3.0
 [0.2.0]: https://github.com/WhileEndless/ProxyRouter/releases/tag/v0.2.0
 [0.1.0]: https://github.com/WhileEndless/ProxyRouter/releases/tag/v0.1.0

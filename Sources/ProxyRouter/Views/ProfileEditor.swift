@@ -30,6 +30,12 @@ struct ProfileEditor: View {
                 if model.routesNeedAttention(profile) {
                     RouteAttentionBanner()
                 }
+                if let conflict = model.manualProxyConflict, profile.isActive {
+                    Label(conflict, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section {
@@ -42,7 +48,7 @@ struct ProfileEditor: View {
                         rule: $rule,
                         index: idx + 1,
                         interfaces: model.interfaces,
-                        warnings: model.routeWarnings.filter { $0.ruleID == rule.id }.map(\.text),
+                        warnings: model.routeWarnings.filter { $0.ruleID == rule.id },
                         canMoveUp: idx > 0,
                         canMoveDown: idx < profile.rules.count - 1,
                         onRoutingChange: { model.routingChanged(in: profileID) },
@@ -62,7 +68,7 @@ struct ProfileEditor: View {
             }
 
             Section {
-                TargetListEditor(text: p.excludes, minHeight: 44, placeholder: "e.g. 203.0.113.0/24 or login.example.com")
+                TargetListEditor(text: p.excludes, minHeight: 44, placeholder: "e.g. 203.0.113.0/24, login.example.com")
             } header: {
                 Text("Exceptions")
             } footer: {
@@ -154,10 +160,9 @@ struct RuleEditor: View {
     @Binding var rule: Rule
     let index: Int
     let interfaces: [NetInterface]
-    let warnings: [String]
+    let warnings: [RouteWarning]
     let canMoveUp: Bool
     let canMoveDown: Bool
-    /// The rule started or stopped producing routes (interface picked, rule switched on/off)
     let onRoutingChange: () -> Void
     let onMove: (Int) -> Void
     let onDelete: () -> Void
@@ -217,16 +222,14 @@ struct RuleEditor: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     TextField("Gateway", text: $rule.outGateway, prompt: Text("automatic"))
                                         .textFieldStyle(.roundedBorder).labelsHidden().frame(width: 180)
-                                    caption("Leave empty: the interface's own router is detected, and VPN tunnels need none. Only fill in if routes go to the wrong router.")
+                                    caption("Leave empty: the interface's own router is detected automatically, and VPN tunnels need none. Only fill in if routes go to the wrong router.")
                                 }
                                 .padding(.top, 4)
                             }
                             .font(.caption)
                         }
-                        ForEach(warnings, id: \.self) { w in
-                            Label(w, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
+                        ForEach(warnings) { w in
+                            RouteWarningRow(warning: w)
                         }
                     }
                 }
@@ -266,7 +269,7 @@ struct RuleEditor: View {
         guard rule.usesInterface else {
             return "Traffic takes the Mac's normal route. Pick an interface (VPN tunnel, second adapter…) to force it out of that one."
         }
-        let i = rule.outInterface
+        let i = rule.outInterface.trimmingCharacters(in: .whitespaces)
         let what: String
         switch rule.action {
         case .direct:
@@ -276,7 +279,7 @@ struct RuleEditor: View {
         case .proxy:
             what = "The proxy server \(rule.proxyHost) and the destinations above are routed out of \(i)."
         }
-        return what + " Routes are added when the profile is turned on and removed when it is off (administrator password). They affect every app. IPs, ranges and exact host names only — wildcard domains cannot become routes."
+        return what + " Routes apply to every app (IPs, ranges, CIDRs, and exact host names). If \(i) is disconnected, these routes are skipped safely and applied automatically when it comes back."
     }
 
     private func label(_ text: String) -> some View {
@@ -288,12 +291,42 @@ struct RuleEditor: View {
     }
 }
 
+struct RouteWarningRow: View {
+    let warning: RouteWarning
+
+    var body: some View {
+        Label(warning.text, systemImage: icon)
+            .font(.caption)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var icon: String {
+        switch warning.kind {
+        case .waiting: "clock.badge.exclamationmark"
+        case .warning: "exclamationmark.triangle.fill"
+        case .error: "xmark.octagon.fill"
+        }
+    }
+
+    private var color: Color {
+        switch warning.kind {
+        case .waiting: .orange
+        case .warning: .orange
+        case .error: .red
+        }
+    }
+}
+
 /// Shown while the system's routes do not match the rules, until the user applies them
 struct RouteAttentionBanner: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         let refused = model.routeIssue != nil
+        let authHint = model.helperStatus == .available
+            ? "Edits to destinations or gateways are applied when you click Apply (uses Touch ID)."
+            : "Edits to destinations or gateways are applied when you click Apply, so you are not asked for your password on every keystroke."
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(refused ? .red : .orange)
@@ -301,7 +334,7 @@ struct RouteAttentionBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(refused ? "Routes are not applied" : "Route changes are waiting")
                     .font(.headline)
-                Text(model.routeIssue ?? "Edits to destinations or gateways are applied when you click Apply, so you are not asked for your password on every keystroke.")
+                Text(model.routeIssue ?? authHint)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -11,26 +11,32 @@ and what is expected from a change.
 ```sh
 git clone https://github.com/WhileEndless/ProxyRouter.git
 cd ProxyRouter
-swift build            # debug build, quick compile check
-./build.sh             # release build, creates build/ProxyRouter.app
-open build/ProxyRouter.app
+make test       # build & run automated unit tests
+make build      # release build -> build/ProxyRouter.app
+make install    # install /Applications/ProxyRouter.app + Touch ID helper & launch
 ```
 
 There is no Xcode project; the app is a plain Swift package. `build.sh` wraps the release
-binary into an `.app` bundle with `Resources/Info.plist` and signs it ad hoc.
+binaries into an `.app` bundle with `Resources/Info.plist`, strips debug symbols, and signs
+ad hoc.
 
 ## Code layout
 
-| File | Responsibility |
+| Path | Responsibility |
 |---|---|
+| `Sources/ProxyRouterShared/HelperProtocol.swift` | Shared IPv4 helpers, strict helper IPC types & validation |
+| `Sources/ProxyRouterHelper/main.swift` | Minimal root LaunchDaemon for validated `route` / `networksetup` operations |
 | `Sources/ProxyRouter/ProxyRouterApp.swift` | App entry point, menu bar menu, signal handling |
 | `Sources/ProxyRouter/AppModel.swift` | State, persistence, applying and restoring settings |
+| `Sources/ProxyRouter/PrivilegeManager.swift` | Touch ID (`LAContext`) + helper client with admin prompt fallback |
 | `Sources/ProxyRouter/Models.swift` | Profiles, rules, target parsing, tolerant decoding |
-| `Sources/ProxyRouter/PAC.swift` | PAC generation, the local PAC server, the test evaluator |
-| `Sources/ProxyRouter/Routes.swift` | Planning routes for rules with an "Out through" interface |
-| `Sources/ProxyRouter/System.swift` | IPv4 helpers, DNS, interfaces, shell and SystemConfiguration access |
-| `Sources/ProxyRouter/AppInfo.swift` | Name, version, license and the About window |
+| `Sources/ProxyRouter/PAC.swift` | PAC generation, local PAC server, test evaluator |
+| `Sources/ProxyRouter/Routes.swift` | Route planning with missing/down interface handling |
+| `Sources/ProxyRouter/System.swift` | DNS, interfaces, `SCDynamicStore` watcher, SystemConfiguration access |
+| `Sources/ProxyRouter/Connections.swift` | Lightweight on-demand `libproc` socket inspector (0% idle CPU) |
+| `Sources/ProxyRouter/AppInfo.swift` | Name, version, license and About window |
 | `Sources/ProxyRouter/Views/` | SwiftUI screens |
+| `Tests/ProxyRouterTests/` | Automated unit tests |
 
 ## Guidelines
 
@@ -41,23 +47,20 @@ binary into an `.app` bundle with `Resources/Info.plist` and signs it ad hoc.
 - When a field changes meaning, write it under a new key and read the old keys through a
   separate container (see `Rule.LegacyKeys`), so old files are migrated instead of misread.
 - The example profile is only created on the very first launch.
-- If you change the meaning of an existing field, bump `ConfigFile.currentVersion` and
-  migrate old values explicitly.
 
 ### Always be able to undo system changes
 - Every change to system settings must be recorded in `RuntimeState` **before** it is made,
   so it can be restored on quit, after a signal, or after a crash on the next launch.
+- Only record routes that actually succeeded on the system.
 - Only touch the networks the user selected. Never change settings globally.
-- Keep privileged operations to a minimum and batch them into a single password prompt.
+
+### Keep the helper minimal and safe
+- `ProxyRouterHelper` must never execute arbitrary shell strings. Every parameter must be
+  strictly validated and passed directly via `Process.arguments`.
 
 ### Keep the PAC file and the test screen in sync
 - `PACGenerator` and `Evaluator` implement the same matching rules. Change both together
-  and check the result with the Test screen.
-
-### User interface
-- All user-facing text is in English and should explain what will happen, not just name
-  the setting.
-- Prefer clear descriptions in section footers over tooltips for important behaviour.
+  and verify with unit tests (`make test`) and the Test screen.
 
 ### Privacy
 - Do not commit personal data: local paths, host names, internal IP ranges, company or
@@ -66,23 +69,10 @@ binary into an `.app` bundle with `Resources/Info.plist` and signs it ad hoc.
 
 ## Testing a change
 
-There is no automated test suite yet. Before opening a pull request:
-
-1. `swift build` compiles without warnings.
-2. Create a profile, turn it on, and confirm on **Current Status** that the chosen network
-   is marked *managed*.
-3. Use **Test an Address** to check matching for IPs, ranges and domains.
-4. Quit the app from the menu and with `kill <pid>`; the network must return to its
-   previous proxy settings.
-5. If you touched routes: add a rule with an "Out through" interface, apply it, check
-   `netstat -rn -f inet`, then turn the profile off and confirm the route is gone.
-
-## Commits and releases
-
-- Keep commits focused and describe *why* in the message.
-- Versions follow Semantic Versioning. To release, update `CFBundleShortVersionString`
-  and `CFBundleVersion` in `Resources/Info.plist`, add an entry to `CHANGELOG.md`, and tag
-  the commit as `vX.Y.Z`.
+1. Run `make test` and confirm all unit tests pass without compiler warnings.
+2. Run `make build` (or `make install`) and confirm the release app bundle builds cleanly.
+3. Verify proxy activation on **Current Status** and test matching on **Test an Address**.
+4. Verify quitting restores previous proxy settings and removes added routes.
 
 ## License
 

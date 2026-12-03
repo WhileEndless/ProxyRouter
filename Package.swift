@@ -5,6 +5,24 @@ let package = Package(
     name: "ProxyRouter",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "ProxyRouter", path: "Sources/ProxyRouter")
+        .target(
+            name: "ProxyRouterShared",
+            path: "Sources/ProxyRouterShared"
+        ),
+        .executableTarget(
+            name: "ProxyRouter",
+            dependencies: ["ProxyRouterShared"],
+            path: "Sources/ProxyRouter"
+        ),
+        .executableTarget(
+            name: "ProxyRouterHelper",
+            dependencies: ["ProxyRouterShared"],
+            path: "Sources/ProxyRouterHelper"
+        ),
+        .testTarget(
+            name: "ProxyRouterTests",
+            dependencies: ["ProxyRouter", "ProxyRouterShared"],
+            path: "Tests/ProxyRouterTests"
+        ),
     ]
 )

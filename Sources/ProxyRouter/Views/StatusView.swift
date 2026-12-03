@@ -16,6 +16,12 @@ struct StatusView: View {
         Form {
             Section {
                 ForEach(model.effectiveProxy, id: \.self) { Text($0).textSelection(.enabled) }
+                if let conflict = model.manualProxyConflict {
+                    Label(conflict, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } header: {
                 Text("What macOS is using right now")
             } footer: {
@@ -42,7 +48,7 @@ struct StatusView: View {
                     Text(r.summary).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 }
                 ForEach(model.routeWarnings) { w in
-                    Label("\(model.ruleLabel(w.ruleID)): \(w.text)", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    RouteWarningRow(warning: RouteWarning(ruleID: w.ruleID, kind: w.kind, text: "\(model.ruleLabel(w.ruleID)): \(w.text)"))
                 }
                 if model.routesNeedAttention {
                     RouteAttentionBanner()
@@ -58,7 +64,7 @@ struct StatusView: View {
             } header: {
                 Text("Routes added by this app")
             } footer: {
-                Text("Created by rules with an “Out through” interface. They are added when the profile is turned on and removed when it is turned off.")
+                Text("Created by rules with an “Out through” interface. Added when the profile is on and the interface is ready; removed automatically when the profile is off or the interface disconnects.")
             }
 
             Section("Network interfaces") {
@@ -66,8 +72,15 @@ struct StatusView: View {
                     HStack {
                         Text(i.name).font(.system(.body, design: .monospaced)).frame(width: 80, alignment: .leading)
                         Text(i.serviceName ?? (i.isPointToPoint ? "Tunnel / VPN" : "—")).foregroundStyle(.secondary)
+                        if i.isUsable {
+                            Badge("ready", color: .green)
+                        } else {
+                            Badge("not ready", color: .orange)
+                        }
                         Spacer()
-                        Text(i.addresses.joined(separator: ", ")).font(.system(.callout, design: .monospaced))
+                        Text(i.addresses.isEmpty ? "no IPv4" : i.addresses.joined(separator: ", "))
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(i.addresses.isEmpty ? .secondary : .primary)
                             .textSelection(.enabled)
                     }
                 }

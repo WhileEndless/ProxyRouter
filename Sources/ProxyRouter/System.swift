@@ -1,60 +1,26 @@
 import Foundation
 import SystemConfiguration
+import Darwin
+import ProxyRouterShared
 
-// MARK: - IPv4 helpers
-
-enum IPv4 {
-    /// "a.b.c.d" -> host byte order
-    static func parse(_ s: String) -> UInt32? {
-        var addr = in_addr()
-        guard inet_pton(AF_INET, s, &addr) == 1 else { return nil }
-        return UInt32(bigEndian: addr.s_addr)
-    }
-
-    static func format(_ v: UInt32) -> String {
-        "\(v >> 24).\((v >> 16) & 255).\((v >> 8) & 255).\(v & 255)"
-    }
-
-    /// Splits [lo, hi] into the smallest set of CIDR blocks
-    static func cidrs(_ lo: UInt32, _ hi: UInt32) -> [(UInt32, Int)] {
-        var out: [(UInt32, Int)] = []
-        var start = UInt64(lo)
-        let end = UInt64(hi)
-        while start <= end {
-            var bits = start == 0 ? 32 : min(32, start.trailingZeroBitCount)
-            while bits > 0 && start + (UInt64(1) << UInt64(bits)) - 1 > end { bits -= 1 }
-            out.append((UInt32(start), 32 - bits))
-            start += UInt64(1) << UInt64(bits)
-        }
-        return out
-    }
-
-    /// Removes the `excluded` ranges from `ranges`
-    static func subtract(_ ranges: [(UInt32, UInt32)], _ excluded: [(UInt32, UInt32)]) -> [(UInt32, UInt32)] {
-        var out = ranges
-        for (elo, ehi) in excluded {
-            out = out.flatMap { (lo, hi) -> [(UInt32, UInt32)] in
-                if ehi < lo || elo > hi { return [(lo, hi)] }
-                var parts: [(UInt32, UInt32)] = []
-                if elo > lo { parts.append((lo, elo - 1)) }
-                if ehi < hi { parts.append((ehi + 1, hi)) }
-                return parts
-            }
-        }
-        return out
-    }
-}
+// MARK: - DNS
 
 enum DNS {
-    static func resolveIPv4(_ host: String) -> [String] {
+    struct Resolution {
+        var ipv4: [String]
+        var hasIPv6: Bool
+    }
+
+    static func resolve(_ host: String) -> Resolution {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var res: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &res) == 0 else { return [] }
+        guard getaddrinfo(host, nil, &hints, &res) == 0 else { return Resolution(ipv4: [], hasIPv6: false) }
         defer { freeaddrinfo(res) }
 
-        var out: [String] = []
+        var ipv4: [String] = []
+        var hasIPv6 = false
         var p = res
         while let ai = p {
             if ai.pointee.ai_family == AF_INET, let sa = ai.pointee.ai_addr {
@@ -63,12 +29,18 @@ enum DNS {
                     var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                     inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
                     let s = String(cString: buf)
-                    if !out.contains(s) { out.append(s) }
+                    if !ipv4.contains(s) { ipv4.append(s) }
                 }
+            } else if ai.pointee.ai_family == AF_INET6 {
+                hasIPv6 = true
             }
             p = ai.pointee.ai_next
         }
-        return out
+        return Resolution(ipv4: ipv4, hasIPv6: hasIPv6)
+    }
+
+    static func resolveIPv4(_ host: String) -> [String] {
+        resolve(host).ipv4
     }
 }
 
@@ -77,22 +49,30 @@ enum DNS {
 struct NetInterface: Identifiable, Hashable {
     var name: String
     var addresses: [String]
+    var ipv6Addresses: [String] = []
     var isUp: Bool
+    var isRunning: Bool = true
     var isPointToPoint: Bool
     var serviceName: String?
 
     var id: String { name }
 
+    /// True when the interface is up, running, and has at least one IPv4 address assigned
+    var isUsable: Bool { isUp && isRunning && !addresses.isEmpty }
+
     var label: String {
         var s = name
         if let serviceName { s += " — \(serviceName)" }
         if !addresses.isEmpty { s += " (\(addresses.joined(separator: ", ")))" }
+        else if !isUsable { s += " (not ready)" }
         return s
     }
 }
 
 enum Interfaces {
-    static func list() -> [NetInterface] {
+    /// Returns every non-loopback network interface (including down/disconnected ones)
+    /// so RoutePlanner can distinguish missing vs down vs no-address interfaces accurately.
+    static func all() -> [NetInterface] {
         var ptr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ptr) == 0 else { return [] }
         defer { freeifaddrs(ptr) }
@@ -104,29 +84,55 @@ enum Interfaces {
             let name = String(cString: ifa.pointee.ifa_name)
             let flags = Int32(ifa.pointee.ifa_flags)
             if map[name] == nil {
-                map[name] = NetInterface(name: name, addresses: [],
-                                         isUp: flags & IFF_UP != 0,
-                                         isPointToPoint: flags & IFF_POINTOPOINT != 0)
+                map[name] = NetInterface(
+                    name: name,
+                    addresses: [],
+                    ipv6Addresses: [],
+                    isUp: flags & IFF_UP != 0,
+                    isRunning: flags & IFF_RUNNING != 0,
+                    isPointToPoint: flags & IFF_POINTOPOINT != 0
+                )
                 order.append(name)
             }
-            if let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
-                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
-                    var addr = sin.pointee.sin_addr
-                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                    inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
-                    map[name]?.addresses.append(String(cString: buf))
+            if let sa = ifa.pointee.ifa_addr {
+                if sa.pointee.sa_family == UInt8(AF_INET) {
+                    sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                        var addr = sin.pointee.sin_addr
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
+                        let s = String(cString: buf)
+                        if !(map[name]?.addresses.contains(s) ?? false) {
+                            map[name]?.addresses.append(s)
+                        }
+                    }
+                } else if sa.pointee.sa_family == UInt8(AF_INET6) {
+                    sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                        var addr = sin6.pointee.sin6_addr
+                        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                        inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+                        let s = String(cString: buf)
+                        if !s.hasPrefix("fe80:") && !(map[name]?.ipv6Addresses.contains(s) ?? false) {
+                            map[name]?.ipv6Addresses.append(s)
+                        }
+                    }
                 }
             }
             p = ifa.pointee.ifa_next
         }
-        // interfaces with an IPv4 address first; loopback excluded
-        return order.compactMap { map[$0] }
-            .filter { $0.name != "lo0" && $0.isUp }
-            .sorted { ($0.addresses.isEmpty ? 1 : 0, $0.name) < ($1.addresses.isEmpty ? 1 : 0, $1.name) }
+        return order.compactMap { map[$0] }.filter { $0.name != "lo0" }
     }
 
-    /// Default gateway scoped to the given interface
+    /// Active interfaces suitable for displaying in UI pickers (usable IPv4 interfaces first)
+    static func list() -> [NetInterface] {
+        all()
+            .filter { $0.isUp && ($0.isRunning || !$0.addresses.isEmpty) }
+            .sorted { ($0.isUsable ? 0 : 1, $0.name) < ($1.isUsable ? 0 : 1, $1.name) }
+    }
+
+    /// Default IPv4 gateway scoped to the given interface.
+    /// Reads SCDynamicStore first (fast, zero subprocesses), falling back to `/sbin/route`.
     static func defaultGateway(for iface: String) -> String? {
+        if let gw = dynamicStoreGateway(for: iface) { return gw }
         let r = Shell.run("/sbin/route", ["-n", "get", "-ifscope", iface, "default"])
         guard r.status == 0 else { return nil }
         for line in r.out.split(separator: "\n") {
@@ -137,6 +143,76 @@ enum Interfaces {
             }
         }
         return nil
+    }
+
+    private static func dynamicStoreGateway(for iface: String) -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "ProxyRouter" as CFString, nil, nil) else { return nil }
+        if let v = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(iface)/IPv4" as CFString) as? [String: Any],
+           let r = v["Router"] as? String, IPv4.parse(r) != nil {
+            return r
+        }
+        guard let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/IPv4" as CFString) as? [String] else {
+            return nil
+        }
+        for key in keys {
+            guard let v = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any],
+                  (v["InterfaceName"] as? String) == iface,
+                  let r = v["Router"] as? String,
+                  IPv4.parse(r) != nil else { continue }
+            return r
+        }
+        return nil
+    }
+}
+
+// MARK: - Event-Driven Network Watcher (SCDynamicStore, 0% CPU when idle)
+
+/// Watches macOS SystemConfiguration for ANY primary service, interface IPv4, link state,
+/// VPN tunnel (`utun*`), or proxy change without polling.
+final class NetworkWatcher {
+    private var store: SCDynamicStore?
+    private let queue = DispatchQueue(label: "proxyrouter.netwatch")
+    private var onChange: (() -> Void)?
+
+    func start(onChange: @escaping () -> Void) {
+        stop()
+        self.onChange = onChange
+        var ctx = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let callback: SCDynamicStoreCallBack = { _, _, info in
+            guard let info else { return }
+            let watcher = Unmanaged<NetworkWatcher>.fromOpaque(info).takeUnretainedValue()
+            watcher.onChange?()
+        }
+        guard let s = SCDynamicStoreCreate(nil, "ProxyRouter.Watcher" as CFString, callback, &ctx) else { return }
+        let keys: [CFString] = [
+            "State:/Network/Global/IPv4" as CFString,
+            "State:/Network/Global/Proxies" as CFString
+        ]
+        let patterns: [CFString] = [
+            "State:/Network/Interface/[^/]+/IPv4" as CFString,
+            "State:/Network/Interface/[^/]+/Link" as CFString
+        ]
+        SCDynamicStoreSetNotificationKeys(s, keys as CFArray, patterns as CFArray)
+        SCDynamicStoreSetDispatchQueue(s, queue)
+        store = s
+    }
+
+    func stop() {
+        if let s = store {
+            SCDynamicStoreSetDispatchQueue(s, nil)
+            store = nil
+        }
+        onChange = nil
+    }
+
+    deinit {
+        stop()
     }
 }
 
@@ -172,7 +248,7 @@ enum Shell {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Runs the commands behind a single administrator password prompt.
+    /// Fallback when the Touch ID helper daemon is not installed: runs commands behind a single admin prompt.
     static func runPrivileged(_ commands: [String]) -> Result {
         let script = commands.joined(separator: "; ")
         let escaped = script

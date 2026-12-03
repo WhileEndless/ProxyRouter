@@ -1,4 +1,5 @@
 import Foundation
+import ProxyRouterShared
 
 // MARK: - Proxy / action types
 
@@ -59,35 +60,40 @@ struct Rule: Codable, Identifiable, Hashable {
     /// Next hop for those routes (empty = detected automatically)
     var outGateway = ""
 
-    var usesInterface: Bool { !outInterface.isEmpty }
+    var usesInterface: Bool { !outInterface.trimmingCharacters(in: .whitespaces).isEmpty }
 
     /// true when the proxy server runs on this Mac, so it connects to the targets itself
     var isLocalProxy: Bool {
-        let h = proxyHost.lowercased()
+        let h = proxyHost.trimmingCharacters(in: .whitespaces).lowercased()
         return h == "localhost" || (IPv4.parse(h).map { $0 >> 24 == 127 } ?? false)
     }
 
     var parsedTargets: [ParsedTarget] { TargetSpec.parseList(targets) }
 
     var isProxyHostValid: Bool {
-        !proxyHost.isEmpty && proxyHost.unicodeScalars.allSatisfy(TargetSpec.hostChars.contains)
+        let h = proxyHost.trimmingCharacters(in: .whitespaces)
+        return !h.isEmpty && h.unicodeScalars.allSatisfy(TargetSpec.hostChars.contains)
             && (1...65535).contains(proxyPort)
     }
 
     /// Value this rule returns from FindProxyForURL
     var pacResult: String {
         switch action {
-        case .proxy: "\(proxyKind.pacKeyword) \(proxyHost):\(proxyPort)" + (fallbackDirect ? "; DIRECT" : "")
-        case .direct: "DIRECT"
+        case .proxy:
+            let h = proxyHost.trimmingCharacters(in: .whitespaces)
+            return "\(proxyKind.pacKeyword) \(h):\(proxyPort)" + (fallbackDirect ? "; DIRECT" : "")
+        case .direct:
+            return "DIRECT"
         }
     }
 
     var actionSummary: String {
         let base = switch action {
-        case .proxy: "\(proxyKind.label) \(proxyHost):\(proxyPort)"
+        case .proxy: "\(proxyKind.label) \(proxyHost.trimmingCharacters(in: .whitespaces)):\(proxyPort)"
         case .direct: "DIRECT"
         }
-        return base + (usesInterface ? ", out through \(outInterface)" : "")
+        let iface = outInterface.trimmingCharacters(in: .whitespaces)
+        return base + (iface.isEmpty ? "" : ", out through \(iface)")
     }
 }
 
@@ -118,6 +124,10 @@ struct AppSettings: Codable, Equatable {
     var pacPort = 18089
     var restoreOnQuit = true
     var removeRoutesOnQuit = true
+    /// Minutes after a successful Touch ID authentication before prompting again (0 = ask every time, -1 = until quit)
+    var touchIDGraceMinutes = 5
+    /// Automatically apply/clean routes when an interface referenced by an active rule connects or disconnects
+    var autoApplyOnInterfaceChange = true
 }
 
 struct ConfigFile: Codable {
@@ -168,7 +178,9 @@ extension AppSettings {
         let d = AppSettings()
         self.init(pacPort: c.value(.pacPort, d.pacPort),
                   restoreOnQuit: c.value(.restoreOnQuit, d.restoreOnQuit),
-                  removeRoutesOnQuit: c.value(.removeRoutesOnQuit, d.removeRoutesOnQuit))
+                  removeRoutesOnQuit: c.value(.removeRoutesOnQuit, d.removeRoutesOnQuit),
+                  touchIDGraceMinutes: c.value(.touchIDGraceMinutes, d.touchIDGraceMinutes),
+                  autoApplyOnInterfaceChange: c.value(.autoApplyOnInterfaceChange, d.autoApplyOnInterfaceChange))
     }
 }
 
@@ -231,6 +243,17 @@ struct RuntimeState: Codable {
     /// service name -> automatic proxy setting before the app took over
     var originals: [String: AutoProxySnapshot] = [:]
     var appliedRoutes: [RouteEntry] = []
+
+    init(originals: [String: AutoProxySnapshot] = [:], appliedRoutes: [RouteEntry] = []) {
+        self.originals = originals
+        self.appliedRoutes = appliedRoutes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.originals = c.value(.originals, [:])
+        self.appliedRoutes = c.value(.appliedRoutes, [])
+    }
 }
 
 // MARK: - Target parsing
